@@ -1,0 +1,6 @@
+{
+  "name": "ZIVPN UDP NET",
+  "description": "Modern dark emerald-green Android VPN client for ZIVPN UDP and Hysteria tunneling with VpnService packet routing, split tunneling, and VIP config import.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
