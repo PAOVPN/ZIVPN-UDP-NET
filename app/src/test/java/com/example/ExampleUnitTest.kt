@@ -3,6 +3,7 @@ package com.example
 import com.example.data.TunnelProtocol
 import com.example.data.ZiVpnConfigParser
 import com.example.data.ZiVpnServerNode
+import com.example.ui.ZiVpnViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -130,5 +131,52 @@ class ExampleUnitTest {
         assertTrue(valid.hasValidCredentials())
         assertFalse(invalid.hasValidCredentials())
         assertFalse(invalidPort.hasValidCredentials())
+    }
+
+    @Test
+    fun adminPasswordValidation_acceptsOnlyExactHardcodedPassword() {
+        assertTrue(ZiVpnViewModel.isValidAdminPassword("HiInternetPAO28"))
+        assertFalse(ZiVpnViewModel.isValidAdminPassword(""))
+        assertFalse(ZiVpnViewModel.isValidAdminPassword("hiinternetpao28"))
+        assertFalse(ZiVpnViewModel.isValidAdminPassword("HiInternetPAO28 "))
+        assertFalse(ZiVpnViewModel.isValidAdminPassword("wrong_password"))
+    }
+
+    @Test
+    fun exportManifestJson_producesValidConfigJsonRoundTrip() {
+        val node = ZiVpnServerNode(
+            id = "sg_vip_1",
+            name = "Singapore VIP 1 (Gaming)",
+            countryCode = "SG",
+            flagEmoji = "🇸🇬",
+            host = "vps.hiinternetvps.xyz",
+            port = 5667,
+            portRange = "6000-19999",
+            password = "your_secret_password",
+            obfs = "zivpn",
+            isCustom = true,
+            isLocked = true
+        )
+
+        val exported = ZiVpnConfigParser.exportManifestJson(
+            version = 3,
+            notice = "New VIP server added",
+            servers = listOf(node)
+        )
+        val parsed = ZiVpnConfigParser.parseManifest(exported).getOrThrow()
+
+        assertEquals(3, parsed.version)
+        assertEquals("New VIP server added", parsed.notice)
+        assertEquals(1, parsed.servers.size)
+        val decoded = parsed.servers.first()
+        assertEquals("sg_vip_1", decoded.id)
+        assertEquals("Singapore VIP 1 (Gaming)", decoded.name)
+        assertEquals("🇸🇬", decoded.flagEmoji)
+        assertEquals("vps.hiinternetvps.xyz", decoded.host)
+        assertEquals(5667, decoded.port)
+        assertEquals("6000-19999", decoded.portRange)
+        assertEquals("your_secret_password", decoded.password)
+        assertEquals("zivpn", decoded.obfs)
+        assertTrue(decoded.isLocked)
     }
 }

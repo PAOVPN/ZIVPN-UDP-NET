@@ -27,6 +27,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +44,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.ZiVpnViewModel
+import com.example.ui.components.AdminAuthDialog
 import com.example.ui.components.CheckUpdatesDialog
 import com.example.ui.components.ServerSelectorBottomSheet
 import com.example.ui.components.TunnelLogsDialog
@@ -92,6 +94,8 @@ fun ZiVpnAppRoot(
     val isLoadingApps by viewModel.isLoadingApps.collectAsStateWithLifecycle()
 
     var showServerSheet by remember { mutableStateOf(false) }
+    var serverSheetInitialTab by remember { mutableIntStateOf(0) }
+    var showAdminAuthDialog by remember { mutableStateOf(false) }
     var showUpdatesDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
 
@@ -232,7 +236,19 @@ fun ZiVpnAppRoot(
                             viewModel.nextAnnouncement()
                         },
                         onOpenServerSelector = {
+                            serverSheetInitialTab = 0
                             showServerSheet = true
+                        },
+                        onRequestAdminUnlock = {
+                            if (uiState.isAdminUnlocked) {
+                                serverSheetInitialTab = 1
+                                showServerSheet = true
+                            } else {
+                                showAdminAuthDialog = true
+                            }
+                        },
+                        onLockAdminMode = {
+                            viewModel.lockAdminMode()
                         },
                         onToggleConnection = {
                             triggerVpnWithNotificationCheck()
@@ -278,9 +294,50 @@ fun ZiVpnAppRoot(
             servers = uiState.servers,
             selectedServerId = uiState.selectedServer.id,
             isUpdatingServers = uiState.isUpdatingServers,
+            isAdminUnlocked = uiState.isAdminUnlocked,
+            configVersion = uiState.configVersion,
+            currentNotice = uiState.announcements.firstOrNull()?.message,
+            initialTab = serverSheetInitialTab,
             onSelectServer = { viewModel.selectServer(it) },
             onRefreshServers = { viewModel.updateServers(isAutoCheck = false) },
+            onRequestAdminUnlock = {
+                showAdminAuthDialog = true
+            },
+            onLockAdminMode = {
+                viewModel.lockAdminMode()
+            },
+            onSaveAdminServer = { editingId, name, flag, host, port, portRange, password, obfs ->
+                viewModel.saveAdminServer(
+                    editingId = editingId,
+                    name = name,
+                    flagEmoji = flag,
+                    host = host,
+                    port = port,
+                    portRange = portRange,
+                    password = password,
+                    obfs = obfs
+                )
+            },
+            onDeleteAdminServer = { viewModel.deleteAdminServer(it) },
+            onExportManifestJson = { versionOverride, noticeOverride ->
+                viewModel.buildExportManifestJson(versionOverride, noticeOverride)
+            },
+            onNotifyMessage = { viewModel.notifyMessage(it) },
             onDismiss = { showServerSheet = false }
+        )
+    }
+
+    if (showAdminAuthDialog) {
+        AdminAuthDialog(
+            onSubmitPassword = { entered ->
+                val ok = viewModel.unlockAdminMode(entered)
+                if (ok) {
+                    serverSheetInitialTab = 1
+                    showServerSheet = true
+                }
+                ok
+            },
+            onDismiss = { showAdminAuthDialog = false }
         )
     }
 

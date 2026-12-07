@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -46,6 +47,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +95,8 @@ fun MainDashboardScreen(
     onUpdateServers: () -> Unit,
     onCycleAnnouncement: () -> Unit,
     onOpenServerSelector: () -> Unit,
+    onRequestAdminUnlock: () -> Unit,
+    onLockAdminMode: () -> Unit,
     onToggleConnection: () -> Unit,
     onOpenLogs: () -> Unit,
     modifier: Modifier = Modifier
@@ -124,8 +131,11 @@ fun MainDashboardScreen(
             // 1. Top Header
             TopDashboardHeader(
                 isUpdatingServers = uiState.isUpdatingServers,
+                isAdminUnlocked = uiState.isAdminUnlocked,
                 onOpenDrawer = onOpenDrawer,
-                onUpdateServers = onUpdateServers
+                onUpdateServers = onUpdateServers,
+                onRequestAdminUnlock = onRequestAdminUnlock,
+                onLockAdminMode = onLockAdminMode
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -141,6 +151,7 @@ fun MainDashboardScreen(
             // 3. Server Node Selector Card
             ServerNodeSelectorCard(
                 server = uiState.selectedServer,
+                isAdminUnlocked = uiState.isAdminUnlocked,
                 onClick = onOpenServerSelector
             )
 
@@ -220,8 +231,11 @@ fun MainDashboardScreen(
 @Composable
 private fun TopDashboardHeader(
     isUpdatingServers: Boolean,
+    isAdminUnlocked: Boolean,
     onOpenDrawer: () -> Unit,
-    onUpdateServers: () -> Unit
+    onUpdateServers: () -> Unit,
+    onRequestAdminUnlock: () -> Unit,
+    onLockAdminMode: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "refreshSpin")
     val spinAngle by infiniteTransition.animateFloat(
@@ -233,6 +247,9 @@ private fun TopDashboardHeader(
         ),
         label = "spinAngle"
     )
+
+    var titleTapCount by remember { mutableIntStateOf(0) }
+    var lastTapMs by remember { mutableLongStateOf(0L) }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -253,9 +270,24 @@ private fun TopDashboardHeader(
             )
         }
 
-        Spacer(modifier = Modifier.width(12.dp))
+        Spacer(modifier = Modifier.width(10.dp))
 
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    val now = System.currentTimeMillis()
+                    titleTapCount = if (now - lastTapMs <= 1600L) titleTapCount + 1 else 1
+                    lastTapMs = now
+                    if (titleTapCount >= 5) {
+                        titleTapCount = 0
+                        onRequestAdminUnlock()
+                    }
+                }
+                .padding(vertical = 2.dp)
+                .testTag("app_title_admin_trigger")
+        ) {
             Text(
                 text = stringResource(R.string.app_name),
                 style = MaterialTheme.typography.headlineSmall,
@@ -264,12 +296,36 @@ private fun TopDashboardHeader(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = stringResource(R.string.app_subtitle),
+                text = if (isAdminUnlocked) "ADMIN MODE UNLOCKED" else stringResource(R.string.app_subtitle),
                 style = MaterialTheme.typography.labelSmall,
-                color = EmeraldPrimary,
-                letterSpacing = 0.8.sp
+                color = if (isAdminUnlocked) VipGold else EmeraldPrimary,
+                letterSpacing = 0.8.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
+
+        IconButton(
+            onClick = {
+                if (isAdminUnlocked) onLockAdminMode() else onRequestAdminUnlock()
+            },
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    if (isAdminUnlocked) VipGold.copy(alpha = 0.16f) else EmeraldSurfaceElevated
+                )
+                .testTag("admin_header_lock_button")
+        ) {
+            Icon(
+                imageVector = if (isAdminUnlocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                contentDescription = if (isAdminUnlocked) "Lock Admin Mode" else "Admin / Custom Server",
+                tint = if (isAdminUnlocked) VipGold else EmeraldTextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(6.dp))
 
         Surface(
             color = EmeraldDeepContainer,
@@ -282,7 +338,7 @@ private fun TopDashboardHeader(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
@@ -292,11 +348,11 @@ private fun TopDashboardHeader(
                         .size(16.dp)
                         .rotate(if (isUpdatingServers) spinAngle else 0f)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(5.dp))
                 Text(
                     text = if (isUpdatingServers) "Updating…" else stringResource(R.string.update_servers),
                     style = MaterialTheme.typography.labelLarge,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     color = EmeraldMint
                 )
             }
@@ -363,6 +419,7 @@ private fun AnnouncementBannerBar(
 @Composable
 private fun ServerNodeSelectorCard(
     server: ZiVpnServerNode,
+    isAdminUnlocked: Boolean,
     onClick: () -> Unit
 ) {
     Surface(
@@ -417,7 +474,7 @@ private fun ServerNodeSelectorCard(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Icon(
-                        imageVector = Icons.Rounded.Lock,
+                        imageVector = if (isAdminUnlocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
                         contentDescription = "Protected official server",
                         tint = VipGold,
                         modifier = Modifier.size(14.dp)
@@ -427,10 +484,14 @@ private fun ServerNodeSelectorCard(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = "Protected Official Server • Encrypted ZIVPN UDP",
+                    text = if (isAdminUnlocked) {
+                        "${server.host}:${server.port} • obfs=${server.obfs}"
+                    } else {
+                        "Protected Official Server • Encrypted ZIVPN UDP"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     fontSize = 11.sp,
-                    color = EmeraldTextSecondary,
+                    color = if (isAdminUnlocked) EmeraldMint else EmeraldTextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

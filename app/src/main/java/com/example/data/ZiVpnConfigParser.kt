@@ -297,6 +297,31 @@ object ZiVpnConfigParser {
         return serverDtoAdapter.indent("  ").toJson(dto)
     }
 
+    fun exportManifestJson(
+        version: Int,
+        notice: String?,
+        servers: List<ZiVpnServerNode>
+    ): String {
+        val manifest = ManifestJsonDto(
+            version = version.coerceAtLeast(1),
+            notice = notice?.takeIf { it.isNotBlank() },
+            servers = servers.map { node ->
+                ServerJsonDto(
+                    id = node.id,
+                    name = node.name,
+                    flag = node.flagEmoji,
+                    host = node.host,
+                    port = node.port,
+                    portRange = node.portRange.ifBlank { "6000-19999" },
+                    password = node.password,
+                    obfs = node.obfs.ifBlank { "zivpn" },
+                    isLocked = true
+                )
+            }
+        )
+        return manifestAdapter.indent("  ").toJson(manifest)
+    }
+
     private fun splitHostPort(serverField: String, fallbackPort: Int): Pair<String, Int> {
         if (!serverField.contains(":")) return serverField.trim() to fallbackPort
         val host = serverField.substringBeforeLast(":").trim(' ', '[', ']')

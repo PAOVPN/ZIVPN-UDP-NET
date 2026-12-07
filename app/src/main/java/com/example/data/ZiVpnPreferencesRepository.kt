@@ -51,6 +51,7 @@ class ZiVpnPreferencesRepository(private val context: Context) {
 
         private val KEY_SELECTED_SERVER_ID = stringPreferencesKey("selected_server_id")
         private val KEY_SERVERS_JSON = stringPreferencesKey("servers_json")
+        private val KEY_CUSTOM_SERVERS_JSON = stringPreferencesKey("custom_servers_json")
         private val KEY_SETTINGS_JSON = stringPreferencesKey("settings_json")
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
         private val KEY_LAST_UPDATE_MS = longPreferencesKey("last_update_ms")
@@ -155,12 +156,24 @@ class ZiVpnPreferencesRepository(private val context: Context) {
     }
 
     val serversFlow: Flow<List<ZiVpnServerNode>> = context.ziVpnDataStore.data.map { prefs ->
-        val raw = prefs[KEY_SERVERS_JSON]
-        val parsed = raw?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
-        if (parsed.isNullOrEmpty()) {
+        val officialRaw = prefs[KEY_SERVERS_JSON]
+        val officialParsed = officialRaw?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
+        val officialList = if (officialParsed.isNullOrEmpty()) {
             defaultPresetServers()
         } else {
-            parsed.map { it.copy(isLocked = true) }
+            officialParsed.map { it.copy(isLocked = true) }
+        }
+
+        val customRaw = prefs[KEY_CUSTOM_SERVERS_JSON]
+        val customList = customRaw?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
+            .orEmpty()
+            .map { it.copy(isCustom = true, isLocked = true) }
+
+        if (customList.isEmpty()) {
+            officialList
+        } else {
+            val customIds = customList.map { it.id }.toSet()
+            officialList.filterNot { it.id in customIds } + customList
         }
     }
 
@@ -222,6 +235,39 @@ class ZiVpnPreferencesRepository(private val context: Context) {
     suspend fun selectServer(serverId: String) {
         context.ziVpnDataStore.edit { prefs ->
             prefs[KEY_SELECTED_SERVER_ID] = serverId
+        }
+    }
+
+    suspend fun saveCustomServer(node: ZiVpnServerNode, selectAfterSave: Boolean = true) {
+        val sanitized = node.copy(
+            isCustom = true,
+            isLocked = true
+        )
+        context.ziVpnDataStore.edit { prefs ->
+            val existing = prefs[KEY_CUSTOM_SERVERS_JSON]
+                ?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
+                .orEmpty()
+                .toMutableList()
+            val idx = existing.indexOfFirst { it.id == sanitized.id }
+            if (idx >= 0) {
+                existing[idx] = sanitized
+            } else {
+                existing.add(0, sanitized)
+            }
+            prefs[KEY_CUSTOM_SERVERS_JSON] = serverListAdapter.toJson(existing)
+            if (selectAfterSave) {
+                prefs[KEY_SELECTED_SERVER_ID] = sanitized.id
+            }
+        }
+    }
+
+    suspend fun deleteCustomServer(serverId: String) {
+        context.ziVpnDataStore.edit { prefs ->
+            val existing = prefs[KEY_CUSTOM_SERVERS_JSON]
+                ?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
+                .orEmpty()
+            val updated = existing.filterNot { it.id == serverId }
+            prefs[KEY_CUSTOM_SERVERS_JSON] = serverListAdapter.toJson(updated)
         }
     }
 

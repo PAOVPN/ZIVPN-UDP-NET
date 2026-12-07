@@ -12,9 +12,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AnnouncementNotice
 import com.example.data.AppPackageInfo
 import com.example.data.SplitTunnelMode
+import com.example.data.TunnelProtocol
 import com.example.data.TunnelStats
 import com.example.data.VpnConnectionState
 import com.example.data.VpnSettings
+import com.example.data.ZiVpnConfigParser
 import com.example.data.ZiVpnPreferencesRepository
 import com.example.data.ZiVpnServerNode
 import com.example.vpn.VpnRuntimeBus
@@ -44,17 +46,25 @@ data class MainUiState(
     val announcements: List<AnnouncementNotice> = ZiVpnPreferencesRepository.DEFAULT_ANNOUNCEMENTS,
     val currentAnnouncementIndex: Int = 0,
     val configVersion: Int = 1,
+    val isAdminUnlocked: Boolean = false,
     val connectionError: String? = null,
     val logs: List<String> = emptyList()
 )
 
 class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
 
+    companion object {
+        const val ADMIN_PASSWORD = "HiInternetPAO28"
+
+        fun isValidAdminPassword(input: String): Boolean = input == ADMIN_PASSWORD
+    }
+
     private val repository = ZiVpnPreferencesRepository(application.applicationContext)
 
     private val _deviceId = MutableStateFlow("····-····-····-····")
     private val _isUpdatingServers = MutableStateFlow(false)
     private val _announcementIndex = MutableStateFlow(0)
+    private val _isAdminUnlocked = MutableStateFlow(false)
 
     private val _installedApps = MutableStateFlow<List<AppPackageInfo>>(emptyList())
     val installedApps: StateFlow<List<AppPackageInfo>> = _installedApps.asStateFlow()
@@ -83,7 +93,8 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeBus.logs,
         _deviceId,
         _isUpdatingServers,
-        _announcementIndex
+        _announcementIndex,
+        _isAdminUnlocked
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val servers = values[0] as List<ZiVpnServerNode>
@@ -100,6 +111,7 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
         val deviceId = values[9] as String
         val isUpdating = values[10] as Boolean
         val announcementIdx = (values[11] as Int) % announcements.size.coerceAtLeast(1)
+        val isAdminUnlocked = values[12] as Boolean
 
         val selected = servers.firstOrNull { it.id == selectedId }
             ?: servers.firstOrNull()
@@ -116,6 +128,7 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
             announcements = announcements,
             currentAnnouncementIndex = announcementIdx,
             configVersion = configVersion,
+            isAdminUnlocked = isAdminUnlocked,
             connectionError = errorMsg,
             logs = logs
         )
@@ -176,6 +189,92 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
                 _toastEvents.tryEmit("Offline: using cached Server Config v${result.version}")
             }
         }
+    }
+
+    fun unlockAdminMode(password: String): Boolean {
+        return if (isValidAdminPassword(password)) {
+            _isAdminUnlocked.value = true
+            _toastEvents.tryEmit("Admin Mode Unlocked")
+            true
+        } else {
+            false
+        }
+    }
+
+    fun lockAdminMode() {
+        _isAdminUnlocked.value = false
+        _toastEvents.tryEmit("Admin Mode Locked")
+    }
+
+    fun saveAdminServer(
+        editingId: String?,
+        name: String,
+        flagEmoji: String,
+        host: String,
+        port: Int,
+        portRange: String,
+        password: String,
+        obfs: String
+    ): Boolean {
+        if (!_isAdminUnlocked.value) return false
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank() || port !in 1..65535) {
+            _snackbarEvents.tryEmit("Enter a valid Server Host/IP and UDP Port (1–65535).")
+            return false
+        }
+        val cleanName = name.trim().ifBlank { "Custom • $cleanHost" }
+        val cleanFlag = flagEmoji.trim().ifBlank { "⚡" }
+        val cleanRange = portRange.trim().ifBlank { "6000-19999" }
+        val cleanObfs = obfs.trim().ifBlank { "zivpn" }
+        val nodeId = editingId?.takeIf { it.isNotBlank() }
+            ?: "custom_${System.currentTimeMillis().toString().takeLast(6)}"
+
+        val node = ZiVpnServerNode(
+            id = nodeId,
+            name = cleanName,
+            countryCode = "VP",
+            flagEmoji = cleanFlag,
+            host = cleanHost,
+            port = port,
+            portRange = cleanRange,
+            password = password.trim(),
+            obfs = cleanObfs,
+            protocol = TunnelProtocol.ZIVPN_UDP,
+            signalStrength = 4,
+            latencyMs = -1,
+            isVip = true,
+            isCustom = true,
+            isLocked = true
+        )
+
+        viewModelScope.launch {
+            repository.saveCustomServer(node, selectAfterSave = true)
+            _toastEvents.tryEmit("Saved server: $cleanName")
+        }
+        return true
+    }
+
+    fun deleteAdminServer(serverId: String) {
+        if (!_isAdminUnlocked.value) return
+        viewModelScope.launch {
+            repository.deleteCustomServer(serverId)
+            _toastEvents.tryEmit("Removed custom server")
+        }
+    }
+
+    fun buildExportManifestJson(
+        versionOverride: Int? = null,
+        noticeOverride: String? = null
+    ): String? {
+        if (!_isAdminUnlocked.value) return null
+        val state = uiState.value
+        val activeNotice = noticeOverride
+            ?: state.announcements.firstOrNull()?.message
+        return ZiVpnConfigParser.exportManifestJson(
+            version = versionOverride ?: state.configVersion,
+            notice = activeNotice,
+            servers = state.servers
+        )
     }
 
     fun toggleVpnConnection() {
