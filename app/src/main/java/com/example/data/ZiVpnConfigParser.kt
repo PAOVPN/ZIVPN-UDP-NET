@@ -1,15 +1,96 @@
 package com.example.data
 
 import android.util.Base64
-import org.json.JSONObject
+import com.squareup.moshi.Json
+import com.squareup.moshi.JsonClass
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.net.URI
 import java.net.URLDecoder
 import java.util.UUID
 
 object ZiVpnConfigParser {
 
+    @JsonClass(generateAdapter = true)
+    internal data class ManifestJsonDto(
+        val version: Int = 1,
+        val notice: String? = null,
+        val servers: List<ServerJsonDto> = emptyList()
+    )
+
+    @JsonClass(generateAdapter = true)
+    internal data class ServerJsonDto(
+        val id: String? = null,
+        val name: String? = null,
+        val remarks: String? = null,
+        val country: String? = null,
+        val flag: String? = null,
+        val server: String? = null,
+        val host: String? = null,
+        val port: Int? = null,
+        @Json(name = "port_range") val portRange: String? = null,
+        val password: String? = null,
+        @Json(name = "auth_str") val authStr: String? = null,
+        val auth: String? = null,
+        val obfs: String? = null,
+        val protocol: String? = null,
+        @Json(name = "is_locked") val isLocked: Boolean? = null,
+        @Json(name = "is_vip") val isVip: Boolean? = null,
+        @Json(name = "up_mbps") val upMbps: Int? = null,
+        @Json(name = "down_mbps") val downMbps: Int? = null
+    )
+
+    private val moshi: Moshi = Moshi.Builder()
+        .addLast(KotlinJsonAdapterFactory())
+        .build()
+
+    private val manifestAdapter = moshi.adapter(ManifestJsonDto::class.java)
+    private val serverDtoAdapter = moshi.adapter(ServerJsonDto::class.java)
+    private val rawMapAdapter = moshi.adapter<Map<String, Any?>>(
+        Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+    )
+
+    sealed interface ImportOutcome {
+        data class SingleNode(val node: ZiVpnServerNode) : ImportOutcome
+        data class Manifest(val payload: ServerManifestPayload) : ImportOutcome
+    }
+
     /**
-     * Parses VIP/custom ZIVPN & Hysteria configs in JSON, URI (zivpn://, hysteria://, hysteria2://, hy2://, udp://),
+     * Parses either a full server update manifest JSON (`{"version":1,"notice":"...","servers":[...]}`)
+     * or a single VIP/custom config (JSON, zivpn://, hysteria://, hy2://, udp://, host:port@password).
+     */
+    fun parseAny(rawInput: String): Result<ImportOutcome> {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Config string cannot be empty."))
+        }
+        if (trimmed.startsWith("{")) {
+            val rawMap = runCatching { rawMapAdapter.fromJson(trimmed) }.getOrNull()
+            if (rawMap != null && rawMap.containsKey("servers")) {
+                return parseManifest(trimmed).map { ImportOutcome.Manifest(it) }
+            }
+        }
+        return parse(trimmed).map { ImportOutcome.SingleNode(it) }
+    }
+
+    fun parseManifest(rawInput: String): Result<ServerManifestPayload> = runCatching {
+        val dto = manifestAdapter.fromJson(rawInput.trim())
+            ?: throw IllegalArgumentException("Invalid manifest JSON.")
+        require(dto.servers.isNotEmpty()) { "Manifest 'servers' array cannot be empty." }
+
+        val nodes = dto.servers.map { item ->
+            mapServerDto(item, defaultIsVip = false, forceUniqueId = false)
+        }
+        ServerManifestPayload(
+            version = dto.version.coerceAtLeast(1),
+            notice = dto.notice?.takeIf { it.isNotBlank() },
+            servers = nodes
+        )
+    }
+
+    /**
+     * Parses a single VIP/custom ZIVPN & Hysteria config in JSON, URI (zivpn://, hysteria://, hysteria2://, hy2://, udp://),
      * or delimited host:port@password format.
      */
     fun parse(rawInput: String): Result<ZiVpnServerNode> {
@@ -27,7 +108,6 @@ object ZiVpnConfigParser {
             trimmed.startsWith("udp://", ignoreCase = true) -> parseSimpleUdp(trimmed.removePrefix("udp://"))
             trimmed.contains("@") || trimmed.contains(":") -> parseSimpleUdp(trimmed)
             else -> {
-                // Attempt raw base64 decode
                 runCatching {
                     val decoded = String(Base64.decode(trimmed, Base64.DEFAULT), Charsets.UTF_8)
                     parse(decoded).getOrThrow()
@@ -37,40 +117,68 @@ object ZiVpnConfigParser {
     }
 
     private fun parseJson(raw: String): Result<ZiVpnServerNode> = runCatching {
-        val obj = JSONObject(raw)
-        val serverField = obj.optString("server").ifBlank { obj.optString("host") }
-        val (parsedHost, parsedPort) = splitHostPort(serverField, obj.optInt("port", 5667))
+        val rawMap = rawMapAdapter.fromJson(raw)
+        if (rawMap != null && rawMap.containsKey("servers")) {
+            return@runCatching parseManifest(raw).getOrThrow().servers.first()
+        }
+        val dto = serverDtoAdapter.fromJson(raw)
+            ?: throw IllegalArgumentException("Invalid server JSON.")
+        mapServerDto(dto, defaultIsVip = true, forceUniqueId = true)
+    }
+
+    private fun mapServerDto(
+        dto: ServerJsonDto,
+        defaultIsVip: Boolean,
+        forceUniqueId: Boolean
+    ): ZiVpnServerNode {
+        val serverField = dto.server?.takeIf { it.isNotBlank() } ?: dto.host.orEmpty()
+        val (parsedHost, parsedPort) = splitHostPort(serverField, dto.port ?: 5667)
 
         require(parsedHost.isNotBlank()) { "Missing 'server' or 'host' field in JSON config." }
         require(parsedPort in 1..65535) { "Invalid UDP port: $parsedPort" }
 
-        val password = obj.optString("password")
-            .ifBlank { obj.optString("auth_str") }
-            .ifBlank { obj.optString("auth") }
-        val obfs = obj.optString("obfs", "zivpn").ifBlank { "zivpn" }
-        val portRange = obj.optString("port_range").ifBlank {
-            if (serverField.contains("-") && serverField.contains(":")) {
-                serverField.substringAfterLast(":")
-            } else {
-                "6000-19999"
-            }
+        val password = dto.password?.takeIf { it.isNotBlank() }
+            ?: dto.authStr?.takeIf { it.isNotBlank() }
+            ?: dto.auth.orEmpty()
+        val obfs = dto.obfs?.takeIf { it.isNotBlank() } ?: "zivpn"
+        val portRange = dto.portRange?.takeIf { it.isNotBlank() } ?: if (
+            serverField.contains("-") && serverField.contains(":")
+        ) {
+            serverField.substringAfterLast(":")
+        } else {
+            "6000-19999"
         }
-        val name = obj.optString("name")
-            .ifBlank { obj.optString("remarks") }
-            .ifBlank { "VIP • $parsedHost" }
-        val country = obj.optString("country", "VIP").uppercase().take(2).ifBlank { "VP" }
-        val protocolStr = obj.optString("protocol", "UDP").uppercase()
+        val name = dto.name?.takeIf { it.isNotBlank() }
+            ?: dto.remarks?.takeIf { it.isNotBlank() }
+            ?: "VIP • $parsedHost"
+        val rawId = dto.id.orEmpty()
+        val id = if (!forceUniqueId && rawId.isNotBlank()) {
+            rawId
+        } else if (!forceUniqueId) {
+            "srv_${(name + parsedHost + parsedPort).hashCode().toUInt()}"
+        } else {
+            "vip_${UUID.randomUUID().toString().take(8)}"
+        }
+        val country = (dto.country ?: "VIP").uppercase().take(2).ifBlank { "VP" }
+        val flagEmoji = dto.flag?.takeIf { it.isNotBlank() } ?: flagForCountry(country)
+        val isLocked = dto.isLocked ?: true
+        val isVip = dto.isVip ?: (
+            defaultIsVip || isLocked ||
+                id.contains("vip", ignoreCase = true) ||
+                name.contains("vip", ignoreCase = true)
+            )
+        val protocolStr = (dto.protocol ?: "UDP").uppercase()
         val protocol = when {
             protocolStr.contains("HYSTERIA") -> TunnelProtocol.HYSTERIA_UDP
             protocolStr.contains("CUSTOM") -> TunnelProtocol.UDP_CUSTOM
             else -> TunnelProtocol.ZIVPN_UDP
         }
 
-        ZiVpnServerNode(
-            id = "vip_${UUID.randomUUID().toString().take(8)}",
+        return ZiVpnServerNode(
+            id = id,
             name = name,
             countryCode = country,
-            flagEmoji = flagForCountry(country),
+            flagEmoji = flagEmoji,
             host = parsedHost,
             port = parsedPort,
             portRange = portRange,
@@ -79,10 +187,11 @@ object ZiVpnConfigParser {
             protocol = protocol,
             signalStrength = 4,
             latencyMs = -1,
-            isVip = true,
-            isCustom = true,
-            upMbps = obj.optInt("up_mbps", 100).coerceIn(1, 1000),
-            downMbps = obj.optInt("down_mbps", 100).coerceIn(1, 1000)
+            isVip = isVip,
+            isCustom = defaultIsVip,
+            isLocked = isLocked,
+            upMbps = (dto.upMbps ?: 100).coerceIn(1, 1000),
+            downMbps = (dto.downMbps ?: 100).coerceIn(1, 1000)
         )
     }
 
@@ -173,17 +282,19 @@ object ZiVpnConfigParser {
     }
 
     fun exportConfigJson(node: ZiVpnServerNode): String {
-        return JSONObject().apply {
-            put("name", node.name)
-            put("server", "${node.host}:${node.port}")
-            put("port", node.port)
-            put("port_range", node.portRange)
-            put("auth", node.password)
-            put("obfs", node.obfs)
-            put("protocol", node.protocol.badge)
-            put("up_mbps", node.upMbps)
-            put("down_mbps", node.downMbps)
-        }.toString(2)
+        val dto = ServerJsonDto(
+            id = node.id,
+            name = node.name,
+            flag = node.flagEmoji,
+            host = node.host,
+            port = node.port,
+            portRange = node.portRange,
+            password = node.password,
+            obfs = node.obfs,
+            protocol = node.protocol.badge,
+            isLocked = node.isLocked
+        )
+        return serverDtoAdapter.indent("  ").toJson(dto)
     }
 
     private fun splitHostPort(serverField: String, fallbackPort: Int): Pair<String, Int> {

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
@@ -69,14 +68,12 @@ import com.example.ui.theme.EmeraldTextPrimary
 import com.example.ui.theme.EmeraldTextSecondary
 import com.example.ui.theme.EmeraldVoid
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import com.example.ui.theme.VipGold
 
 @Composable
 fun ZiVpnDrawerContent(
     deviceId: String,
     autoReconnect: Boolean,
     splitTunnelCount: Int,
-    onImportVipConfig: () -> Unit,
     onCopyDeviceId: () -> Unit,
     onOpenSplitTunneling: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -166,15 +163,6 @@ fun ZiVpnDrawerContent(
                     .padding(horizontal = 12.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                DrawerActionRow(
-                    icon = Icons.Rounded.FileDownload,
-                    iconTint = VipGold,
-                    title = stringResource(R.string.menu_import_vip),
-                    subtitle = "JSON, zivpn://, hysteria:// or custom",
-                    onClick = onImportVipConfig,
-                    testTag = "drawer_import_vip"
-                )
-
                 // My Device ID card with Copy badge
                 Surface(
                     color = EmeraldSurfaceElevated,

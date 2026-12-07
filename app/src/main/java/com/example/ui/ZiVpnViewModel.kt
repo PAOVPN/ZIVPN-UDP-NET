@@ -15,7 +15,6 @@ import com.example.data.SplitTunnelMode
 import com.example.data.TunnelStats
 import com.example.data.VpnConnectionState
 import com.example.data.VpnSettings
-import com.example.data.ZiVpnConfigParser
 import com.example.data.ZiVpnPreferencesRepository
 import com.example.data.ZiVpnServerNode
 import com.example.vpn.VpnRuntimeBus
@@ -36,7 +35,6 @@ import kotlinx.coroutines.withContext
 
 data class MainUiState(
     val servers: List<ZiVpnServerNode> = emptyList(),
-    val customNode: ZiVpnServerNode = ZiVpnPreferencesRepository.DEFAULT_CUSTOM_NODE,
     val selectedServer: ZiVpnServerNode = ZiVpnPreferencesRepository.defaultPresetServers().first(),
     val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
     val stats: TunnelStats = TunnelStats(),
@@ -45,6 +43,7 @@ data class MainUiState(
     val isUpdatingServers: Boolean = false,
     val announcements: List<AnnouncementNotice> = ZiVpnPreferencesRepository.DEFAULT_ANNOUNCEMENTS,
     val currentAnnouncementIndex: Int = 0,
+    val configVersion: Int = 1,
     val connectionError: String? = null,
     val logs: List<String> = emptyList()
 )
@@ -66,14 +65,18 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val toastEvents = _toastEvents.asSharedFlow()
+
     private val _vpnPermissionPrompt = MutableSharedFlow<Intent>(extraBufferCapacity = 2)
     val vpnPermissionPrompt = _vpnPermissionPrompt.asSharedFlow()
 
     val uiState: StateFlow<MainUiState> = combine(
         repository.serversFlow,
-        repository.customNodeFlow,
         repository.selectedServerIdFlow,
         repository.settingsFlow,
+        repository.announcementsFlow,
+        repository.configVersionFlow,
         VpnRuntimeBus.connectionState,
         VpnRuntimeBus.stats,
         VpnRuntimeBus.errorMessage,
@@ -84,35 +87,35 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val servers = values[0] as List<ZiVpnServerNode>
-        val customNode = values[1] as ZiVpnServerNode
-        val selectedId = values[2] as String
-        val settings = values[3] as VpnSettings
-        val connState = values[4] as VpnConnectionState
-        val stats = values[5] as TunnelStats
-        val errorMsg = values[6] as String?
+        val selectedId = values[1] as String
+        val settings = values[2] as VpnSettings
         @Suppress("UNCHECKED_CAST")
-        val logs = values[7] as List<String>
-        val deviceId = values[8] as String
-        val isUpdating = values[9] as Boolean
-        val announcementIdx = values[10] as Int
+        val announcements = values[3] as List<AnnouncementNotice>
+        val configVersion = values[4] as Int
+        val connState = values[5] as VpnConnectionState
+        val stats = values[6] as TunnelStats
+        val errorMsg = values[7] as String?
+        @Suppress("UNCHECKED_CAST")
+        val logs = values[8] as List<String>
+        val deviceId = values[9] as String
+        val isUpdating = values[10] as Boolean
+        val announcementIdx = (values[11] as Int) % announcements.size.coerceAtLeast(1)
 
-        val selected = if (selectedId == customNode.id) {
-            customNode
-        } else {
-            servers.firstOrNull { it.id == selectedId } ?: servers.firstOrNull() ?: customNode
-        }
+        val selected = servers.firstOrNull { it.id == selectedId }
+            ?: servers.firstOrNull()
+            ?: ZiVpnPreferencesRepository.defaultPresetServers().first()
 
         MainUiState(
             servers = servers,
-            customNode = customNode,
             selectedServer = selected,
             connectionState = connState,
             stats = stats,
             settings = settings,
             deviceId = deviceId,
             isUpdatingServers = isUpdating,
-            announcements = ZiVpnPreferencesRepository.DEFAULT_ANNOUNCEMENTS,
+            announcements = announcements,
             currentAnnouncementIndex = announcementIdx,
+            configVersion = configVersion,
             connectionError = errorMsg,
             logs = logs
         )
@@ -126,17 +129,20 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _deviceId.value = repository.getOrCreateDeviceId()
         }
+        // Auto-check official server config on app launch
+        updateServers(isAutoCheck = true)
+
         viewModelScope.launch {
             while (isActive) {
                 delay(7000L)
-                val size = ZiVpnPreferencesRepository.DEFAULT_ANNOUNCEMENTS.size
+                val size = uiState.value.announcements.size.coerceAtLeast(1)
                 _announcementIndex.value = (_announcementIndex.value + 1) % size
             }
         }
     }
 
     fun nextAnnouncement() {
-        val size = ZiVpnPreferencesRepository.DEFAULT_ANNOUNCEMENTS.size
+        val size = uiState.value.announcements.size.coerceAtLeast(1)
         _announcementIndex.value = (_announcementIndex.value + 1) % size
     }
 
@@ -149,52 +155,27 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveCustomNode(node: ZiVpnServerNode) {
-        viewModelScope.launch {
-            repository.saveCustomNode(node, selectImmediately = true)
-            _snackbarEvents.tryEmit("Custom ZIVPN UDP credentials saved.")
-        }
-    }
-
-    fun deleteImportedServer(serverId: String) {
-        viewModelScope.launch {
-            repository.deleteServer(serverId)
-            _snackbarEvents.tryEmit("Removed VIP server node.")
-        }
-    }
-
-    fun updateServers() {
+    fun updateServers(isAutoCheck: Boolean = false) {
         if (_isUpdatingServers.value) return
         viewModelScope.launch {
             _isUpdatingServers.value = true
-            val updated = repository.refreshServers()
+            val result = runCatching { repository.refreshServers() }.getOrNull()
             _isUpdatingServers.value = false
-            val reachableCount = updated.count { it.latencyMs in 1..9999 }
-            _snackbarEvents.tryEmit(
-                if (reachableCount > 0) {
-                    "Updated ${updated.size} nodes ($reachableCount reachable)."
-                } else {
-                    "Server list synced (${updated.size} nodes ready)."
-                }
-            )
-        }
-    }
 
-    fun importVipConfig(rawInput: String): Boolean {
-        val result = ZiVpnConfigParser.parse(rawInput)
-        return result.fold(
-            onSuccess = { node ->
-                viewModelScope.launch {
-                    repository.addImportedServer(node)
-                    _snackbarEvents.tryEmit("Imported VIP node: ${node.name}")
+            if (result == null) {
+                if (!isAutoCheck) {
+                    _toastEvents.tryEmit("Unable to reach update server. Using cached nodes.")
                 }
-                true
-            },
-            onFailure = { err ->
-                _snackbarEvents.tryEmit(err.message ?: "Invalid VIP config format.")
-                false
+                return@launch
             }
-        )
+
+            if (result.remoteFetched) {
+                _announcementIndex.value = 0
+                _toastEvents.tryEmit("Updated to Server Config v${result.version}")
+            } else if (!isAutoCheck) {
+                _toastEvents.tryEmit("Offline: using cached Server Config v${result.version}")
+            }
+        }
     }
 
     fun toggleVpnConnection() {
@@ -203,17 +184,29 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
             VpnConnectionState.CONNECTED,
             VpnConnectionState.CONNECTING -> {
                 val ctx = getApplication<Application>()
-                ctx.startService(ZiVpnService.buildDisconnectIntent(ctx))
+                runCatching {
+                    ctx.startService(ZiVpnService.buildDisconnectIntent(ctx))
+                }.onFailure { err ->
+                    VpnRuntimeBus.updateState(VpnConnectionState.DISCONNECTED)
+                    _snackbarEvents.tryEmit("Stopped tunnel (${err.message ?: "closed"}). ")
+                }
             }
             VpnConnectionState.DISCONNECTED,
             VpnConnectionState.ERROR -> {
                 val node = current.selectedServer
                 if (!node.hasValidCredentials()) {
-                    _snackbarEvents.tryEmit("Please enter a valid Server IP/Domain and UDP Port first.")
+                    _snackbarEvents.tryEmit("Server config unavailable. Tap Update Servers to sync.")
                     return
                 }
                 val ctx = getApplication<Application>()
-                val prepareIntent = VpnService.prepare(ctx)
+                val prepareIntent = runCatching { VpnService.prepare(ctx) }.getOrElse { err ->
+                    VpnRuntimeBus.updateState(
+                        VpnConnectionState.ERROR,
+                        "VPN service unavailable on this device."
+                    )
+                    _snackbarEvents.tryEmit("VPN prepare failed: ${err.message ?: "unsupported"}")
+                    return
+                }
                 if (prepareIntent != null) {
                     _vpnPermissionPrompt.tryEmit(prepareIntent)
                 } else {
@@ -236,7 +229,16 @@ class ZiVpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun launchVpnService(node: ZiVpnServerNode, settings: VpnSettings) {
         val ctx = getApplication<Application>()
         val intent = ZiVpnService.buildConnectIntent(ctx, node, settings)
-        ContextCompat.startForegroundService(ctx, intent)
+        runCatching {
+            ContextCompat.startForegroundService(ctx, intent)
+        }.onFailure { err ->
+            VpnRuntimeBus.appendLog("Failed to start ZiVpnService: ${err.message}")
+            VpnRuntimeBus.updateState(
+                VpnConnectionState.ERROR,
+                err.message ?: "Could not start VPN service."
+            )
+            _snackbarEvents.tryEmit("Could not start VPN service: ${err.message ?: "error"}")
+        }
     }
 
     fun setAutoReconnect(enabled: Boolean) {

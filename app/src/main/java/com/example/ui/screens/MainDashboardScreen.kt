@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -414,17 +415,20 @@ private fun ServerNodeSelectorCard(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = "Protected official server",
+                        tint = VipGold,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = if (server.host.isNotBlank()) {
-                        "${server.host}:${server.port} • obfs:${server.obfs}"
-                    } else {
-                        "Tap to configure custom ZIVPN UDP host & password"
-                    },
-                    fontFamily = JetBrainsMonoFontFamily,
+                    text = "Protected Official Server • Encrypted ZIVPN UDP",
+                    style = MaterialTheme.typography.bodyMedium,
                     fontSize = 11.sp,
                     color = EmeraldTextSecondary,
                     maxLines = 1,

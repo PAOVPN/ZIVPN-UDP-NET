@@ -11,6 +11,78 @@ import org.junit.Test
 class ExampleUnitTest {
 
     @Test
+    fun parseServerManifestJson_extractsVersionNoticeAndLockedServer() {
+        val manifestJson = """
+            {
+              "version": 1,
+              "notice": "ဆာဗာအသစ်များ Update လုပ်ပြီးပါပြီ (Version 1)",
+              "servers": [
+                {
+                  "id": "sg_vip_1",
+                  "name": "Singapore VIP 1 (Gaming)",
+                  "flag": "🇸🇬",
+                  "host": "vps.hiinternetvps.xyz",
+                  "port": 5667,
+                  "port_range": "6000-19999",
+                  "password": "your_secret_password",
+                  "obfs": "zivpn",
+                  "is_locked": true
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val outcome = ZiVpnConfigParser.parseAny(manifestJson).getOrThrow()
+        assertTrue(outcome is ZiVpnConfigParser.ImportOutcome.Manifest)
+        val payload = (outcome as ZiVpnConfigParser.ImportOutcome.Manifest).payload
+
+        assertEquals(1, payload.version)
+        assertEquals("ဆာဗာအသစ်များ Update လုပ်ပြီးပါပြီ (Version 1)", payload.notice)
+        assertEquals(1, payload.servers.size)
+
+        val server = payload.servers.first()
+        assertEquals("sg_vip_1", server.id)
+        assertEquals("Singapore VIP 1 (Gaming)", server.name)
+        assertEquals("🇸🇬", server.flagEmoji)
+        assertEquals("vps.hiinternetvps.xyz", server.host)
+        assertEquals(5667, server.port)
+        assertEquals("6000-19999", server.portRange)
+        assertEquals("your_secret_password", server.password)
+        assertEquals("zivpn", server.obfs)
+        assertTrue(server.isLocked)
+        assertTrue(server.isVip)
+    }
+
+    @Test
+    fun parseServerManifestJson_defaultsIsLockedToTrueWhenOmitted() {
+        val manifestJson = """
+            {
+              "version": 2,
+              "notice": "Updated nodes",
+              "servers": [
+                {
+                  "name": "Thailand UDP VIP",
+                  "flag": "🇹🇭",
+                  "host": "th.example.com",
+                  "port": 5667,
+                  "port_range": "6000-19999",
+                  "password": "secret",
+                  "obfs": "zivpn"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val outcome = ZiVpnConfigParser.parseAny(manifestJson).getOrThrow()
+        assertTrue(outcome is ZiVpnConfigParser.ImportOutcome.Manifest)
+        val payload = (outcome as ZiVpnConfigParser.ImportOutcome.Manifest).payload
+        assertEquals(2, payload.version)
+        val server = payload.servers.first()
+        assertTrue(server.isLocked)
+        assertTrue(server.id.isNotBlank())
+    }
+
+    @Test
     fun parseHysteriaUri_extractsHostPortAuthAndObfs() {
         val hyUri = "hysteria://sg.example.com:36712?auth=pass123&obfs=salamander#SG-Fast"
         val node = ZiVpnConfigParser.parse(hyUri).getOrThrow()

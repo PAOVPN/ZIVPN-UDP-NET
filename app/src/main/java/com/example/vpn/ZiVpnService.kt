@@ -24,8 +24,11 @@ import com.example.data.TunnelProtocol
 import com.example.data.VpnConnectionState
 import com.example.data.VpnSettings
 import com.example.data.ZiVpnServerNode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -47,6 +50,7 @@ class ZiVpnService : VpnService() {
         const val EXTRA_SERVER_PASSWORD = "extra_server_password"
         const val EXTRA_SERVER_OBFS = "extra_server_obfs"
         const val EXTRA_SERVER_PROTOCOL = "extra_server_protocol"
+        const val EXTRA_SERVER_LOCKED = "extra_server_locked"
 
         const val EXTRA_MTU = "extra_mtu"
         const val EXTRA_DNS_PRIMARY = "extra_dns_primary"
@@ -79,6 +83,7 @@ class ZiVpnService : VpnService() {
             putExtra(EXTRA_SERVER_PASSWORD, node.password)
             putExtra(EXTRA_SERVER_OBFS, node.obfs)
             putExtra(EXTRA_SERVER_PROTOCOL, node.protocol.name)
+            putExtra(EXTRA_SERVER_LOCKED, node.isLocked)
             putExtra(EXTRA_MTU, settings.mtu)
             putExtra(EXTRA_DNS_PRIMARY, settings.dnsPrimary)
             putExtra(EXTRA_DNS_SECONDARY, settings.dnsSecondary)
@@ -98,7 +103,19 @@ class ZiVpnService : VpnService() {
             }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        VpnRuntimeBus.appendLog("VPN service error: ${throwable.message ?: throwable::class.java.simpleName}")
+        VpnRuntimeBus.updateState(
+            VpnConnectionState.ERROR,
+            throwable.message ?: "Unexpected VPN tunnel failure."
+        )
+        runCatching { teardownActiveTunnel(keepState = true) }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
+    private var connectJob: Job? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var tunnelEngine: ZiVpnUdpTunnelEngine? = null
     private var nativeProcesses: HysteriaCoreBridge.NativeProcesses? = null
@@ -118,75 +135,123 @@ class ZiVpnService : VpnService() {
                 val node = extractServerNode(intent)
                 val settings = extractSettings(intent)
                 startTunnel(node, settings)
+                return START_NOT_STICKY
+            }
+            else -> {
+                runCatching { stopSelf() }
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
     }
 
     private fun startTunnel(node: ZiVpnServerNode, settings: VpnSettings) {
-        if (!node.hasValidCredentials()) {
-            VpnRuntimeBus.appendLog("Connection aborted: invalid server host or UDP port.")
-            VpnRuntimeBus.updateState(VpnConnectionState.ERROR, "Enter a valid Server IP/Domain and UDP port.")
-            stopSelf()
+        ensureNotificationChannel()
+        val foregroundStarted = runCatching {
+            startForegroundCompat(buildNotification(node, "Connecting to ${node.name}…"))
+        }.onFailure { err ->
+            VpnRuntimeBus.appendLog("Foreground service start notice: ${err.message}")
+        }.isSuccess
+
+        if (!foregroundStarted) {
+            VpnRuntimeBus.updateState(
+                VpnConnectionState.ERROR,
+                "Unable to start VPN foreground service on this device."
+            )
+            runCatching { stopSelf() }
             return
         }
 
+        if (!node.hasValidCredentials()) {
+            VpnRuntimeBus.appendLog("Connection aborted: invalid server configuration.")
+            VpnRuntimeBus.updateState(
+                VpnConnectionState.ERROR,
+                "Server configuration is invalid. Tap Update Servers to refresh."
+            )
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
+            return
+        }
+
+        connectJob?.cancel()
         teardownActiveTunnel(keepState = true)
         currentNode = node
         currentSettings = settings
         VpnRuntimeBus.setActiveServer(node)
         VpnRuntimeBus.updateState(VpnConnectionState.CONNECTING)
-        VpnRuntimeBus.appendLog("Establishing ZIVPN UDP tunnel -> ${node.host}:${node.port}")
+        val endpointDisplay = if (node.isLocked) "[Protected Official Server]" else "${node.host}:${node.port}"
+        VpnRuntimeBus.appendLog("Establishing ZIVPN UDP tunnel -> $endpointDisplay")
 
-        ensureNotificationChannel()
-        startForegroundCompat(buildNotification(node, "Connecting to ${node.name}…"))
+        connectJob = serviceScope.launch {
+            try {
+                delay(250L)
+                val established = establishVpnInterface(node, settings)
+                if (established == null) {
+                    VpnRuntimeBus.appendLog("Failed to establish Android VpnService TUN interface.")
+                    VpnRuntimeBus.updateState(
+                        VpnConnectionState.ERROR,
+                        "VPN permission denied or TUN interface unavailable."
+                    )
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    runCatching { stopSelf() }
+                    return@launch
+                }
 
-        serviceScope.launch {
-            delay(350L)
-            val established = establishVpnInterface(node, settings)
-            if (established == null) {
-                VpnRuntimeBus.appendLog("Failed to establish Android VpnService TUN interface.")
-                VpnRuntimeBus.updateState(VpnConnectionState.ERROR, "TUN interface could not be created.")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
-
-            tunInterface = established
-            if (settings.wakeLockEnabled) {
-                acquireWakeLock()
-            }
-
-            val coreBridge = HysteriaCoreBridge(this@ZiVpnService)
-            coreBridge.writeRuntimeConfig(node, settings)
-
-            val native = if (coreBridge.hasNativeCoreAvailable()) {
-                coreBridge.startNativePipeline(node, settings, established.fd)
-            } else {
-                VpnRuntimeBus.appendLog("Native libuz/tun2socks not bundled; running Kotlin protected UDP TUN relay.")
-                null
-            }
-            nativeProcesses = native
-
-            val engineLabel = if (native != null) {
-                "Hysteria/ZIVPN Core + tun2socks"
-            } else {
-                "ZIVPN UDP TUN Engine"
-            }
-
-            val engine = ZiVpnUdpTunnelEngine(
-                vpnService = this@ZiVpnService,
-                node = node,
-                settings = settings,
                 tunInterface = established
-            )
-            tunnelEngine = engine
-            engine.start(serviceScope, engineLabel, native)
+                if (settings.wakeLockEnabled) {
+                    acquireWakeLock()
+                }
 
-            registerNetworkWatcher(settings)
-            VpnRuntimeBus.updateState(VpnConnectionState.CONNECTED)
-            VpnRuntimeBus.appendLog("Tunnel active [$engineLabel] (${node.protocol.badge})")
-            updateNotification(node, "Connected • ${node.host}:${node.port}")
+                val coreBridge = HysteriaCoreBridge(this@ZiVpnService)
+                runCatching {
+                    coreBridge.writeRuntimeConfig(node, settings)
+                }.onFailure { err ->
+                    VpnRuntimeBus.appendLog("Config write notice: ${err.message}")
+                }
+
+                val native = if (coreBridge.hasNativeCoreAvailable()) {
+                    runCatching {
+                        coreBridge.startNativePipeline(node, settings, established.fd)
+                    }.onFailure { err ->
+                        VpnRuntimeBus.appendLog("Native core fallback to Kotlin UDP relay: ${err.message}")
+                    }.getOrNull()
+                } else {
+                    VpnRuntimeBus.appendLog("Native libuz/tun2socks not bundled; running Kotlin protected UDP TUN relay.")
+                    null
+                }
+                nativeProcesses = native
+
+                val engineLabel = if (native != null) {
+                    "Hysteria/ZIVPN Core + tun2socks"
+                } else {
+                    "ZIVPN UDP TUN Engine"
+                }
+
+                val engine = ZiVpnUdpTunnelEngine(
+                    vpnService = this@ZiVpnService,
+                    node = node,
+                    settings = settings,
+                    tunInterface = established
+                )
+                tunnelEngine = engine
+                engine.start(serviceScope, engineLabel, native)
+
+                registerNetworkWatcher(settings)
+                VpnRuntimeBus.updateState(VpnConnectionState.CONNECTED)
+                VpnRuntimeBus.appendLog("Tunnel active [$engineLabel] (${node.protocol.badge})")
+                val connectedLabel = if (node.isLocked) "Connected • Protected Official Server" else "Connected • ${node.host}:${node.port}"
+                updateNotification(node, connectedLabel)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                VpnRuntimeBus.appendLog("Tunnel startup exception: ${t.message ?: t::class.java.simpleName}")
+                teardownActiveTunnel(keepState = true)
+                VpnRuntimeBus.updateState(
+                    VpnConnectionState.ERROR,
+                    t.message ?: "Failed to initialize ZIVPN UDP tunnel."
+                )
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf() }
+            }
         }
     }
 
@@ -251,7 +316,8 @@ class ZiVpnService : VpnService() {
             override fun onAvailable(network: Network) {
                 val node = currentNode ?: return
                 if (VpnRuntimeBus.connectionState.value == VpnConnectionState.CONNECTED) {
-                    VpnRuntimeBus.appendLog("Network changed; Auto-Reconnect verified route for ${node.host}:${node.port}")
+                    val label = if (node.isLocked) node.name else "${node.host}:${node.port}"
+                    VpnRuntimeBus.appendLog("Network changed; Auto-Reconnect verified route for $label")
                 }
             }
 
@@ -274,18 +340,20 @@ class ZiVpnService : VpnService() {
     }
 
     private fun disconnectTunnel() {
+        connectJob?.cancel()
+        connectJob = null
         VpnRuntimeBus.updateState(VpnConnectionState.DISCONNECTING)
         VpnRuntimeBus.appendLog("Disconnecting ZIVPN UDP tunnel…")
         teardownActiveTunnel(keepState = false)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
     }
 
     private fun teardownActiveTunnel(keepState: Boolean) {
         unregisterNetworkWatcher()
-        tunnelEngine?.stop()
+        runCatching { tunnelEngine?.stop() }
         tunnelEngine = null
-        nativeProcesses?.destroyAll()
+        runCatching { nativeProcesses?.destroyAll() }
         nativeProcesses = null
         runCatching { tunInterface?.close() }
         tunInterface = null
@@ -298,10 +366,14 @@ class ZiVpnService : VpnService() {
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java) ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ZiVpnUdpNet::TunnelLock").apply {
-            setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L)
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ZiVpnUdpNet::TunnelLock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
+        }.onFailure { err ->
+            VpnRuntimeBus.appendLog("WakeLock notice: ${err.message}")
         }
     }
 
@@ -316,16 +388,18 @@ class ZiVpnService : VpnService() {
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.vpn_notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.vpn_notification_channel_desc)
-                setShowBadge(false)
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java) ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.vpn_notification_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.vpn_notification_channel_desc)
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(channel)
             }
-            nm.createNotificationChannel(channel)
         }
     }
 
@@ -343,8 +417,10 @@ class ZiVpnService : VpnService() {
     }
 
     private fun updateNotification(node: ZiVpnServerNode, statusText: String) {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(node, statusText))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.notify(NOTIFICATION_ID, buildNotification(node, statusText))
+        }
     }
 
     private fun buildNotification(node: ZiVpnServerNode, statusText: String): Notification {
@@ -362,7 +438,7 @@ class ZiVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentTitle("${node.flagEmoji} ${node.name}")
             .setContentText(statusText)
             .setOngoing(true)
@@ -377,7 +453,7 @@ class ZiVpnService : VpnService() {
         val protocol = runCatching { TunnelProtocol.valueOf(protocolName) }
             .getOrDefault(TunnelProtocol.ZIVPN_UDP)
         return ZiVpnServerNode(
-            id = intent.getStringExtra(EXTRA_SERVER_ID) ?: "custom_zivpn",
+            id = intent.getStringExtra(EXTRA_SERVER_ID) ?: "official_zivpn",
             name = intent.getStringExtra(EXTRA_SERVER_NAME) ?: "ZIVPN UDP Node",
             countryCode = intent.getStringExtra(EXTRA_SERVER_COUNTRY) ?: "VP",
             flagEmoji = intent.getStringExtra(EXTRA_SERVER_FLAG) ?: "⚡",
@@ -386,7 +462,8 @@ class ZiVpnService : VpnService() {
             portRange = intent.getStringExtra(EXTRA_SERVER_PORT_RANGE) ?: "6000-19999",
             password = intent.getStringExtra(EXTRA_SERVER_PASSWORD).orEmpty(),
             obfs = intent.getStringExtra(EXTRA_SERVER_OBFS) ?: "zivpn",
-            protocol = protocol
+            protocol = protocol,
+            isLocked = intent.getBooleanExtra(EXTRA_SERVER_LOCKED, true)
         )
     }
 
@@ -416,6 +493,7 @@ class ZiVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        connectJob?.cancel()
         teardownActiveTunnel(keepState = false)
         serviceScope.cancel()
         super.onDestroy()

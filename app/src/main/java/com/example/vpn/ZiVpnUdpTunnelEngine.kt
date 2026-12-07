@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import com.example.data.TunnelStats
 import com.example.data.VpnSettings
 import com.example.data.ZiVpnServerNode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,89 +50,108 @@ class ZiVpnUdpTunnelEngine(
 
         // Measure initial endpoint latency & bind protected UDP channel for keepalive/relay
         tunnelJob = scope.launch(Dispatchers.IO) {
-            val resolvedAddress = runCatching {
-                InetAddress.getByName(node.host)
-            }.getOrNull()
+            try {
+                val resolvedAddress = runCatching {
+                    InetAddress.getByName(node.host)
+                }.getOrNull()
 
-            if (resolvedAddress != null) {
-                val channel = DatagramChannel.open()
-                vpnService.protect(channel.socket())
-                channel.configureBlocking(false)
-                runCatching {
-                    channel.connect(InetSocketAddress(resolvedAddress, node.port))
-                    udpChannel = channel
-                    VpnRuntimeBus.appendLog("Protected UDP socket connected -> ${resolvedAddress.hostAddress}:${node.port} (obfs=${node.obfs})")
-                    sendObfuscatedKeepalive(channel)
-                }.onFailure { err ->
-                    VpnRuntimeBus.appendLog("UDP socket setup notice: ${err.message}")
+                if (resolvedAddress != null) {
+                    runCatching {
+                        val channel = DatagramChannel.open()
+                        vpnService.protect(channel.socket())
+                        channel.configureBlocking(false)
+                        channel.connect(InetSocketAddress(resolvedAddress, node.port))
+                        udpChannel = channel
+                        val endpointLabel = if (node.isLocked) "[Protected Official Server]" else "${resolvedAddress.hostAddress}:${node.port}"
+                        VpnRuntimeBus.appendLog("Protected UDP socket connected -> $endpointLabel (obfs=${node.obfs})")
+                        sendObfuscatedKeepalive(channel)
+                    }.onFailure { err ->
+                        VpnRuntimeBus.appendLog("UDP socket setup notice: ${err.message}")
+                    }
+                } else {
+                    val hostLabel = if (node.isLocked) "[Protected Official Server]" else node.host
+                    VpnRuntimeBus.appendLog("DNS resolve deferred for $hostLabel; TUN packet capture active.")
                 }
-            } else {
-                VpnRuntimeBus.appendLog("DNS resolve deferred for ${node.host}; TUN packet capture active.")
-            }
 
-            if (nativeBridgeProcesses != null) {
-                // Native core owns TUN fd; monitor process streams
-                monitorNativeStream(nativeBridgeProcesses.coreProcess, "core")
-            } else {
-                // Kotlin TUN packet reader & protected UDP relay loop
-                runTunPacketLoop(resolvedAddress)
+                if (nativeBridgeProcesses != null) {
+                    // Native core owns TUN fd; monitor process streams
+                    monitorNativeStream(nativeBridgeProcesses.coreProcess, "core")
+                } else {
+                    // Kotlin TUN packet reader & protected UDP relay loop
+                    runTunPacketLoop(resolvedAddress)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                VpnRuntimeBus.appendLog("UDP tunnel loop notice: ${t.message ?: t::class.java.simpleName}")
             }
         }
 
         // Real-time 1Hz telemetry & RTT probe loop
         statsJob = scope.launch(Dispatchers.IO) {
-            var prevTx = 0L
-            var prevRx = 0L
-            var tickCount = 0
+            try {
+                var prevTx = 0L
+                var prevRx = 0L
+                var tickCount = 0
 
-            while (isActive) {
-                delay(1000L)
-                tickCount++
+                while (isActive) {
+                    delay(1000L)
+                    tickCount++
 
-                val curTx = totalTxBytes.get()
-                val curRx = totalRxBytes.get()
-                val upRate = (curTx - prevTx).coerceAtLeast(0L)
-                val downRate = (curRx - prevRx).coerceAtLeast(0L)
-                prevTx = curTx
-                prevRx = curRx
+                    val curTx = totalTxBytes.get()
+                    val curRx = totalRxBytes.get()
+                    val upRate = (curTx - prevTx).coerceAtLeast(0L)
+                    val downRate = (curRx - prevRx).coerceAtLeast(0L)
+                    prevTx = curTx
+                    prevRx = curRx
 
-                if (tickCount % 5 == 1) {
-                    val measuredRtt = measureEndpointRtt(node.host, node.port)
-                    if (measuredRtt > 0) {
-                        latestLatencyMs = measuredRtt
+                    if (tickCount % 5 == 1) {
+                        val measuredRtt = measureEndpointRtt(node.host, node.port)
+                        if (measuredRtt > 0) {
+                            latestLatencyMs = measuredRtt
+                        }
+                        udpChannel?.let { ch ->
+                            runCatching { sendObfuscatedKeepalive(ch) }
+                        }
                     }
-                    udpChannel?.let { ch ->
-                        runCatching { sendObfuscatedKeepalive(ch) }
-                    }
-                }
 
-                VpnRuntimeBus.updateStats(
-                    TunnelStats(
-                        uploadBytesPerSec = upRate,
-                        downloadBytesPerSec = downRate,
-                        totalUploadBytes = curTx,
-                        totalDownloadBytes = curRx,
-                        latencyMs = latestLatencyMs,
-                        connectedDurationSec = (System.currentTimeMillis() - startMs) / 1000L,
-                        activeEngineLabel = engineLabel,
-                        packetsRelayed = packetCounter.get()
+                    VpnRuntimeBus.updateStats(
+                        TunnelStats(
+                            uploadBytesPerSec = upRate,
+                            downloadBytesPerSec = downRate,
+                            totalUploadBytes = curTx,
+                            totalDownloadBytes = curRx,
+                            latencyMs = latestLatencyMs,
+                            connectedDurationSec = (System.currentTimeMillis() - startMs) / 1000L,
+                            activeEngineLabel = engineLabel,
+                            packetsRelayed = packetCounter.get()
+                        )
                     )
-                )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                VpnRuntimeBus.appendLog("Telemetry stopped: ${t.message ?: t::class.java.simpleName}")
             }
         }
     }
 
     private fun runTunPacketLoop(serverAddress: InetAddress?) {
-        val inputStream = FileInputStream(tunInterface.fileDescriptor)
-        val outputStream = FileOutputStream(tunInterface.fileDescriptor)
-        val packet = ByteArray(settings.mtu.coerceIn(576, 4096))
-        val dnsForwardSocket = DatagramChannel.open().apply {
-            vpnService.protect(socket())
-            socket().soTimeout = 1500
-        }
-        val dnsTarget = runCatching { InetAddress.getByName(settings.dnsPrimary) }.getOrNull()
+        var inputStream: FileInputStream? = null
+        var outputStream: FileOutputStream? = null
+        var dnsForwardSocket: DatagramChannel? = null
 
         try {
+            val fd = tunInterface.fileDescriptor
+            inputStream = FileInputStream(fd)
+            outputStream = FileOutputStream(fd)
+            val packet = ByteArray(settings.mtu.coerceIn(576, 4096))
+            dnsForwardSocket = DatagramChannel.open().apply {
+                vpnService.protect(socket())
+                socket().soTimeout = 1500
+            }
+            val dnsTarget = runCatching { InetAddress.getByName(settings.dnsPrimary) }.getOrNull()
+
             while (!Thread.currentThread().isInterrupted) {
                 val length = inputStream.read(packet)
                 if (length <= 0) {
@@ -145,6 +165,7 @@ class ZiVpnUdpTunnelEngine(
                 val version = (packet[0].toInt() shr 4) and 0x0F
                 if (version == 4 && length >= 20) {
                     val ihl = (packet[0].toInt() and 0x0F) * 4
+                    if (ihl < 20 || length < ihl) continue
                     val protocol = packet[9].toInt() and 0xFF
 
                     // UDP (17) packet handling: forward DNS (port 53) and encapsulate ZIVPN UDP frames
@@ -190,12 +211,12 @@ class ZiVpnUdpTunnelEngine(
             }
         } catch (_: InterruptedException) {
             // Normal shutdown
-        } catch (e: Exception) {
-            VpnRuntimeBus.appendLog("TUN loop ended: ${e.message ?: "closed"}")
+        } catch (t: Throwable) {
+            VpnRuntimeBus.appendLog("TUN loop ended: ${t.message ?: "closed"}")
         } finally {
-            runCatching { dnsForwardSocket.close() }
-            runCatching { inputStream.close() }
-            runCatching { outputStream.close() }
+            runCatching { dnsForwardSocket?.close() }
+            runCatching { inputStream?.close() }
+            runCatching { outputStream?.close() }
         }
     }
 

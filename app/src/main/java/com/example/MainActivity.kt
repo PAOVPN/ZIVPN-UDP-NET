@@ -8,6 +8,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,7 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
@@ -43,17 +44,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.ZiVpnViewModel
 import com.example.ui.components.CheckUpdatesDialog
-import com.example.ui.components.ImportVipConfigDialog
 import com.example.ui.components.ServerSelectorBottomSheet
 import com.example.ui.components.TunnelLogsDialog
 import com.example.ui.components.ZiVpnDrawerContent
 import com.example.ui.screens.MainDashboardScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplitTunnelingScreen
-import com.example.ui.theme.EmeraldBorder
 import com.example.ui.theme.EmeraldMint
 import com.example.ui.theme.EmeraldSurfaceElevated
 import com.example.ui.theme.EmeraldTextPrimary
+import com.example.ui.theme.EmeraldVoid
 import com.example.ui.theme.ZiVpnTheme
 import kotlinx.coroutines.launch
 
@@ -92,7 +92,6 @@ fun ZiVpnAppRoot(
     val isLoadingApps by viewModel.isLoadingApps.collectAsStateWithLifecycle()
 
     var showServerSheet by remember { mutableStateOf(false) }
-    var showImportDialog by remember { mutableStateOf(false) }
     var showUpdatesDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
 
@@ -109,7 +108,6 @@ fun ZiVpnAppRoot(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Proceed with VPN connect regardless of notification grant
         viewModel.toggleVpnConnection()
     }
 
@@ -120,8 +118,18 @@ fun ZiVpnAppRoot(
     }
 
     LaunchedEffect(Unit) {
+        viewModel.toastEvents.collect { message ->
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(Unit) {
         viewModel.vpnPermissionPrompt.collect { intent ->
-            vpnPermissionLauncher.launch(intent)
+            runCatching {
+                vpnPermissionLauncher.launch(intent)
+            }.onFailure { err ->
+                viewModel.notifyMessage("Unable to open VPN permission prompt: ${err.message}")
+            }
         }
     }
 
@@ -132,7 +140,11 @@ fun ZiVpnAppRoot(
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                runCatching {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }.onFailure {
+                    viewModel.toggleVpnConnection()
+                }
                 return
             }
         }
@@ -156,10 +168,6 @@ fun ZiVpnAppRoot(
                 deviceId = uiState.deviceId,
                 autoReconnect = uiState.settings.autoReconnect,
                 splitTunnelCount = uiState.settings.splitTunnelPackages.size,
-                onImportVipConfig = {
-                    scope.launch { drawerState.close() }
-                    showImportDialog = true
-                },
                 onCopyDeviceId = {
                     clipboard.setText(AnnotatedString(uiState.deviceId))
                     scope.launch { drawerState.close() }
@@ -199,11 +207,11 @@ fun ZiVpnAppRoot(
                         containerColor = EmeraldSurfaceElevated,
                         contentColor = EmeraldTextPrimary,
                         actionColor = EmeraldMint,
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(14.dp)
                     )
                 }
             },
-            containerColor = com.example.ui.theme.EmeraldVoid,
+            containerColor = EmeraldVoid,
             modifier = Modifier.fillMaxSize()
         ) { _ ->
             NavHost(
@@ -218,7 +226,7 @@ fun ZiVpnAppRoot(
                             scope.launch { drawerState.open() }
                         },
                         onUpdateServers = {
-                            viewModel.updateServers()
+                            viewModel.updateServers(isAutoCheck = false)
                         },
                         onCycleAnnouncement = {
                             viewModel.nextAnnouncement()
@@ -268,21 +276,11 @@ fun ZiVpnAppRoot(
     if (showServerSheet) {
         ServerSelectorBottomSheet(
             servers = uiState.servers,
-            customNode = uiState.customNode,
             selectedServerId = uiState.selectedServer.id,
             isUpdatingServers = uiState.isUpdatingServers,
             onSelectServer = { viewModel.selectServer(it) },
-            onSaveCustomNode = { viewModel.saveCustomNode(it) },
-            onDeleteServer = { viewModel.deleteImportedServer(it) },
-            onRefreshServers = { viewModel.updateServers() },
+            onRefreshServers = { viewModel.updateServers(isAutoCheck = false) },
             onDismiss = { showServerSheet = false }
-        )
-    }
-
-    if (showImportDialog) {
-        ImportVipConfigDialog(
-            onImport = { raw -> viewModel.importVipConfig(raw) },
-            onDismiss = { showImportDialog = false }
         )
     }
 

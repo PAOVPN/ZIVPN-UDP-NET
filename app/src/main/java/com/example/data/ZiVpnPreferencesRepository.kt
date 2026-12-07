@@ -6,6 +6,7 @@ import android.provider.Settings
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -17,10 +18,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 private val Context.ziVpnDataStore: DataStore<Preferences> by preferencesDataStore(name = "zivpn_udp_prefs")
 
@@ -32,35 +36,44 @@ class ZiVpnPreferencesRepository(private val context: Context) {
 
     private val serverListType = Types.newParameterizedType(List::class.java, ZiVpnServerNode::class.java)
     private val serverListAdapter = moshi.adapter<List<ZiVpnServerNode>>(serverListType)
-    private val serverAdapter = moshi.adapter(ZiVpnServerNode::class.java)
     private val settingsAdapter = moshi.adapter(VpnSettings::class.java)
 
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
     companion object {
+        const val OFFICIAL_CONFIG_URL =
+            "https://raw.githubusercontent.com/PAOVPN/ZIVPN-UDP-NET/main/config.json"
+
         private val KEY_SELECTED_SERVER_ID = stringPreferencesKey("selected_server_id")
         private val KEY_SERVERS_JSON = stringPreferencesKey("servers_json")
-        private val KEY_CUSTOM_NODE_JSON = stringPreferencesKey("custom_node_json")
         private val KEY_SETTINGS_JSON = stringPreferencesKey("settings_json")
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
         private val KEY_LAST_UPDATE_MS = longPreferencesKey("last_update_ms")
-
-        val DEFAULT_CUSTOM_NODE = ZiVpnServerNode(
-            id = "custom_zivpn",
-            name = "Custom ZIVPN UDP",
-            countryCode = "CUSTOM",
-            flagEmoji = "🛠️",
-            host = "",
-            port = 5667,
-            portRange = "6000-19999",
-            password = "",
-            obfs = "zivpn",
-            protocol = TunnelProtocol.UDP_CUSTOM,
-            signalStrength = 4,
-            latencyMs = -1,
-            isVip = false,
-            isCustom = true
-        )
+        private val KEY_REMOTE_NOTICE = stringPreferencesKey("remote_notice")
+        private val KEY_CONFIG_VERSION = intPreferencesKey("config_version")
 
         fun defaultPresetServers(): List<ZiVpnServerNode> = listOf(
+            ZiVpnServerNode(
+                id = "sg_vip_1",
+                name = "Singapore VIP 1 (Gaming)",
+                countryCode = "SG",
+                flagEmoji = "🇸🇬",
+                host = "vps.hiinternetvps.xyz",
+                port = 5667,
+                portRange = "6000-19999",
+                password = "your_secret_password",
+                obfs = "zivpn",
+                protocol = TunnelProtocol.ZIVPN_UDP,
+                signalStrength = 4,
+                latencyMs = 26,
+                isVip = true,
+                isLocked = true
+            ),
             ZiVpnServerNode(
                 id = "th_udp_01",
                 name = "Thailand UDP Server",
@@ -74,7 +87,8 @@ class ZiVpnPreferencesRepository(private val context: Context) {
                 protocol = TunnelProtocol.ZIVPN_UDP,
                 signalStrength = 4,
                 latencyMs = 28,
-                isVip = false
+                isVip = false,
+                isLocked = true
             ),
             ZiVpnServerNode(
                 id = "sg_hy_01",
@@ -89,7 +103,8 @@ class ZiVpnPreferencesRepository(private val context: Context) {
                 protocol = TunnelProtocol.HYSTERIA_UDP,
                 signalStrength = 4,
                 latencyMs = 34,
-                isVip = true
+                isVip = true,
+                isLocked = true
             ),
             ZiVpnServerNode(
                 id = "jp_udp_01",
@@ -104,7 +119,8 @@ class ZiVpnPreferencesRepository(private val context: Context) {
                 protocol = TunnelProtocol.ZIVPN_UDP,
                 signalStrength = 3,
                 latencyMs = 68,
-                isVip = false
+                isVip = false,
+                isLocked = true
             ),
             ZiVpnServerNode(
                 id = "my_udp_01",
@@ -119,40 +135,21 @@ class ZiVpnPreferencesRepository(private val context: Context) {
                 protocol = TunnelProtocol.ZIVPN_UDP,
                 signalStrength = 4,
                 latencyMs = 41,
-                isVip = false
-            ),
-            ZiVpnServerNode(
-                id = "de_hy_01",
-                name = "Germany Frankfurt VIP",
-                countryCode = "DE",
-                flagEmoji = "🇩🇪",
-                host = "de-fra-01.zivpn-node.net",
-                port = 36712,
-                portRange = "10000-35000",
-                password = "zivpn",
-                obfs = "zivpn",
-                protocol = TunnelProtocol.HYSTERIA_UDP,
-                signalStrength = 3,
-                latencyMs = 132,
-                isVip = true
+                isVip = false,
+                isLocked = true
             )
         )
 
         val DEFAULT_ANNOUNCEMENTS = listOf(
             AnnouncementNotice(
+                id = "promo_v1",
+                badge = "V1 UPDATE",
+                message = "ဆာဗာအသစ်များ Update လုပ်ပြီးပါပြီ (Version 1)"
+            ),
+            AnnouncementNotice(
                 id = "promo_1",
-                badge = "VIP UDP",
-                message = "ZIVPN UDP & Hysteria v2 multi-port hopping active — zero throttling on SG & TH nodes."
-            ),
-            AnnouncementNotice(
-                id = "promo_2",
-                badge = "NOTICE",
-                message = "Tap 'Custom ZIVPN' in the server sheet to connect your own private ZIVPN server IP & password."
-            ),
-            AnnouncementNotice(
-                id = "promo_3",
-                badge = "RELEASE",
-                message = "v2.4.0 Engine: Improved tun2socks packet ring buffer & battery-safe Auto-Reconnect."
+                badge = "OFFICIAL",
+                message = "ZIVPN UDP & Hysteria protected nodes ready — tap Update Servers anytime for latest routes."
             )
         )
     }
@@ -160,16 +157,15 @@ class ZiVpnPreferencesRepository(private val context: Context) {
     val serversFlow: Flow<List<ZiVpnServerNode>> = context.ziVpnDataStore.data.map { prefs ->
         val raw = prefs[KEY_SERVERS_JSON]
         val parsed = raw?.let { runCatching { serverListAdapter.fromJson(it) }.getOrNull() }
-        if (parsed.isNullOrEmpty()) defaultPresetServers() else parsed
-    }
-
-    val customNodeFlow: Flow<ZiVpnServerNode> = context.ziVpnDataStore.data.map { prefs ->
-        val raw = prefs[KEY_CUSTOM_NODE_JSON]
-        raw?.let { runCatching { serverAdapter.fromJson(it) }.getOrNull() } ?: DEFAULT_CUSTOM_NODE
+        if (parsed.isNullOrEmpty()) {
+            defaultPresetServers()
+        } else {
+            parsed.map { it.copy(isLocked = true) }
+        }
     }
 
     val selectedServerIdFlow: Flow<String> = context.ziVpnDataStore.data.map { prefs ->
-        prefs[KEY_SELECTED_SERVER_ID] ?: "th_udp_01"
+        prefs[KEY_SELECTED_SERVER_ID] ?: "sg_vip_1"
     }
 
     val settingsFlow: Flow<VpnSettings> = context.ziVpnDataStore.data.map { prefs ->
@@ -177,8 +173,24 @@ class ZiVpnPreferencesRepository(private val context: Context) {
         raw?.let { runCatching { settingsAdapter.fromJson(it) }.getOrNull() } ?: VpnSettings()
     }
 
-    val lastUpdateMsFlow: Flow<Long> = context.ziVpnDataStore.data.map { prefs ->
-        prefs[KEY_LAST_UPDATE_MS] ?: 0L
+    val announcementsFlow: Flow<List<AnnouncementNotice>> = context.ziVpnDataStore.data.map { prefs ->
+        val remoteNotice = prefs[KEY_REMOTE_NOTICE]
+        val version = prefs[KEY_CONFIG_VERSION] ?: 1
+        if (!remoteNotice.isNullOrBlank()) {
+            listOf(
+                AnnouncementNotice(
+                    id = "remote_notice_v$version",
+                    badge = "V$version UPDATE",
+                    message = remoteNotice
+                )
+            ) + DEFAULT_ANNOUNCEMENTS.drop(1)
+        } else {
+            DEFAULT_ANNOUNCEMENTS
+        }
+    }
+
+    val configVersionFlow: Flow<Int> = context.ziVpnDataStore.data.map { prefs ->
+        prefs[KEY_CONFIG_VERSION] ?: 1
     }
 
     suspend fun getOrCreateDeviceId(): String {
@@ -213,36 +225,6 @@ class ZiVpnPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveCustomNode(node: ZiVpnServerNode, selectImmediately: Boolean = true) {
-        val normalized = node.copy(id = "custom_zivpn", isCustom = true)
-        context.ziVpnDataStore.edit { prefs ->
-            prefs[KEY_CUSTOM_NODE_JSON] = serverAdapter.toJson(normalized)
-            if (selectImmediately) {
-                prefs[KEY_SELECTED_SERVER_ID] = normalized.id
-            }
-        }
-    }
-
-    suspend fun addImportedServer(node: ZiVpnServerNode) {
-        val current = serversFlow.first().toMutableList()
-        current.removeAll { it.host == node.host && it.port == node.port && it.isVip }
-        current.add(0, node)
-        context.ziVpnDataStore.edit { prefs ->
-            prefs[KEY_SERVERS_JSON] = serverListAdapter.toJson(current)
-            prefs[KEY_SELECTED_SERVER_ID] = node.id
-        }
-    }
-
-    suspend fun deleteServer(serverId: String) {
-        val current = serversFlow.first().filterNot { it.id == serverId }
-        context.ziVpnDataStore.edit { prefs ->
-            prefs[KEY_SERVERS_JSON] = serverListAdapter.toJson(current)
-            if (prefs[KEY_SELECTED_SERVER_ID] == serverId) {
-                prefs[KEY_SELECTED_SERVER_ID] = current.firstOrNull()?.id ?: "custom_zivpn"
-            }
-        }
-    }
-
     suspend fun updateSettings(transform: (VpnSettings) -> VpnSettings) {
         val current = settingsFlow.first()
         val updated = transform(current)
@@ -251,13 +233,30 @@ class ZiVpnPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun refreshServers(): List<ZiVpnServerNode> = withContext(Dispatchers.IO) {
-        val existing = serversFlow.first()
-        val imported = existing.filter { it.isVip && !it.id.startsWith("sg_hy") && !it.id.startsWith("de_hy") }
-        val defaults = defaultPresetServers()
-        val merged = (imported + defaults).distinctBy { it.id }
+    data class RefreshResult(
+        val servers: List<ZiVpnServerNode>,
+        val remoteFetched: Boolean,
+        val version: Int,
+        val notice: String?
+    )
 
-        val updatedList = merged.map { node ->
+    suspend fun refreshServers(): RefreshResult = withContext(Dispatchers.IO) {
+        val currentSelectedId = selectedServerIdFlow.first()
+        val existingServers = serversFlow.first()
+        val existingVersion = configVersionFlow.first()
+
+        val fetchedManifest = fetchRemoteManifest(OFFICIAL_CONFIG_URL)
+        val remoteFetched = fetchedManifest != null
+        val activeVersion = fetchedManifest?.version ?: existingVersion
+        val activeNotice = fetchedManifest?.notice
+
+        val baseList: List<ZiVpnServerNode> = if (fetchedManifest != null) {
+            fetchedManifest.servers.map { it.copy(isLocked = true) }
+        } else {
+            existingServers.ifEmpty { defaultPresetServers() }.map { it.copy(isLocked = true) }
+        }
+
+        val updatedList = baseList.map { node ->
             val measured = probeTcpLatency(node.host, node.port)
             if (measured > 0) {
                 val signal = when {
@@ -266,23 +265,52 @@ class ZiVpnPreferencesRepository(private val context: Context) {
                     measured < 220 -> 2
                     else -> 1
                 }
-                node.copy(latencyMs = measured, signalStrength = signal)
+                node.copy(latencyMs = measured, signalStrength = signal, isLocked = true)
             } else {
-                node
+                node.copy(isLocked = true)
             }
         }
 
         context.ziVpnDataStore.edit { prefs ->
             prefs[KEY_SERVERS_JSON] = serverListAdapter.toJson(updatedList)
             prefs[KEY_LAST_UPDATE_MS] = System.currentTimeMillis()
+            if (remoteFetched) {
+                prefs[KEY_CONFIG_VERSION] = activeVersion
+                if (!activeNotice.isNullOrBlank()) {
+                    prefs[KEY_REMOTE_NOTICE] = activeNotice
+                }
+                if (updatedList.none { it.id == currentSelectedId } && updatedList.isNotEmpty()) {
+                    prefs[KEY_SELECTED_SERVER_ID] = updatedList.first().id
+                }
+            }
         }
-        updatedList
+
+        if (remoteFetched) {
+            updateSettings { it.copy(configVersion = activeVersion, remoteConfigUrl = OFFICIAL_CONFIG_URL) }
+        }
+
+        RefreshResult(
+            servers = updatedList,
+            remoteFetched = remoteFetched,
+            version = activeVersion,
+            notice = activeNotice
+        )
     }
 
-    /**
-     * Measures real socket connect latency (ms) when host is reachable, returning -1 if offline/unreachable.
-     */
-    suspend fun probeTcpLatency(host: String, port: Int, timeoutMs: Int = 1800): Int =
+    private fun fetchRemoteManifest(url: String): ServerManifestPayload? = runCatching {
+        val req = Request.Builder()
+            .url(url.trim())
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching null
+            val body = resp.body?.string() ?: return@runCatching null
+            ZiVpnConfigParser.parseManifest(body).getOrNull()
+        }
+    }.getOrNull()
+
+    suspend fun probeTcpLatency(host: String, port: Int, timeoutMs: Int = 1500): Int =
         withContext(Dispatchers.IO) {
             if (host.isBlank() || port !in 1..65535) return@withContext -1
             runCatching {

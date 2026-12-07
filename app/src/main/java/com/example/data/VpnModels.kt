@@ -43,6 +43,7 @@ data class ZiVpnServerNode(
     val latencyMs: Int = -1,
     val isVip: Boolean = false,
     val isCustom: Boolean = false,
+    val isLocked: Boolean = true,
     val upMbps: Int = 100,
     val downMbps: Int = 100
 ) {
@@ -50,6 +51,12 @@ data class ZiVpnServerNode(
         return host.isNotBlank() && port in 1..65535
     }
 }
+
+data class ServerManifestPayload(
+    val version: Int,
+    val notice: String?,
+    val servers: List<ZiVpnServerNode>
+)
 
 data class TunnelStats(
     val uploadBytesPerSec: Long = 0L,
@@ -75,7 +82,9 @@ data class VpnSettings(
     val splitTunnelPackages: List<String> = emptyList(),
     val udpReceiveWindow: Int = 8388608,
     val wakeLockEnabled: Boolean = true,
-    val portHoppingEnabled: Boolean = true
+    val portHoppingEnabled: Boolean = true,
+    val remoteConfigUrl: String = "https://raw.githubusercontent.com/PAOVPN/ZIVPN-UDP-NET/main/config.json",
+    val configVersion: Int = 1
 )
 
 data class AppPackageInfo(
