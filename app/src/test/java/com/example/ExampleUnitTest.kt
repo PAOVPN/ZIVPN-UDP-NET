@@ -1,9 +1,13 @@
 package com.example
 
 import com.example.data.TunnelProtocol
+import com.example.data.VpnSettings
 import com.example.data.ZiVpnConfigParser
 import com.example.data.ZiVpnServerNode
 import com.example.ui.ZiVpnViewModel
+import com.example.vpn.HysteriaCoreBridge
+import com.example.vpn.Socks5PacketUtils
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -178,5 +182,70 @@ class ExampleUnitTest {
         assertEquals("your_secret_password", decoded.password)
         assertEquals("zivpn", decoded.obfs)
         assertTrue(decoded.isLocked)
+    }
+
+    @Test
+    fun hysteriaRuntimeConfigJson_bindsSocks5Port1080AndPortHopping() {
+        val node = ZiVpnServerNode(
+            id = "sg_vip_1",
+            name = "Singapore VIP 1",
+            countryCode = "SG",
+            flagEmoji = "🇸🇬",
+            host = "vps.hiinternetvps.xyz",
+            port = 5667,
+            portRange = "6000-19999",
+            password = "secret_password",
+            obfs = "zivpn",
+            isLocked = true
+        )
+        val hoppingJson = HysteriaCoreBridge.buildRuntimeConfigJson(
+            node = node,
+            settings = VpnSettings(portHoppingEnabled = true, upSpeedMbps = 40, downSpeedMbps = 80)
+        )
+        assertTrue(hoppingJson.contains("\"server\": \"vps.hiinternetvps.xyz:6000-19999\""))
+        assertTrue(hoppingJson.contains("\"listen\": \"127.0.0.1:1080\""))
+        assertTrue(hoppingJson.contains("\"obfs\": \"zivpn\""))
+        assertTrue(hoppingJson.contains("\"auth\": \"secret_password\""))
+
+        val singlePortJson = HysteriaCoreBridge.buildRuntimeConfigJson(
+            node = node,
+            settings = VpnSettings(portHoppingEnabled = false)
+        )
+        assertTrue(singlePortJson.contains("\"server\": \"vps.hiinternetvps.xyz:5667\""))
+
+        val sanitized = HysteriaCoreBridge.sanitizeLogLine(
+            "connected to vps.hiinternetvps.xyz auth=secret_password",
+            node
+        )
+        assertFalse(sanitized.contains("vps.hiinternetvps.xyz"))
+        assertFalse(sanitized.contains("secret_password"))
+        assertTrue(sanitized.contains("[protected-host]"))
+        assertTrue(sanitized.contains("***"))
+    }
+
+    @Test
+    fun socks5UdpAndTcpPacketBuilders_produceValidHeadersAndChecksums() {
+        val srcIp = byteArrayOf(10, 0, 0, 2)
+        val dstIp = byteArrayOf(8, 8, 8, 8)
+        val payload = byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01)
+
+        val wrapped = Socks5PacketUtils.wrapSocks5UdpDatagram(dstIp, 53, payload)
+        assertEquals(16, wrapped.size)
+        val unwrapped = Socks5PacketUtils.unwrapSocks5UdpPayload(wrapped, wrapped.size)
+        assertArrayEquals(payload, unwrapped)
+
+        val tcpPkt = Socks5PacketUtils.buildIpv4TcpPacket(
+            srcIp = dstIp,
+            dstIp = srcIp,
+            srcPort = 443,
+            dstPort = 51234,
+            seqNum = 100L,
+            ackNum = 200L,
+            flags = Socks5PacketUtils.FLAG_PSH or Socks5PacketUtils.FLAG_ACK,
+            payload = payload
+        )
+        // Verifying ones-complement checksum over header including checksum field yields 0
+        assertEquals(0, Socks5PacketUtils.onesComplementChecksum(tcpPkt, 0, 20))
+        assertEquals(0, Socks5PacketUtils.computeTcpChecksum(dstIp, srcIp, tcpPkt, 20, tcpPkt.size - 20))
     }
 }

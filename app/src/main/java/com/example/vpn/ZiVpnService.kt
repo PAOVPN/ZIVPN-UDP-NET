@@ -183,10 +183,37 @@ class ZiVpnService : VpnService() {
 
         connectJob = serviceScope.launch {
             try {
-                delay(250L)
+                delay(150L)
+                val coreBridge = HysteriaCoreBridge(this@ZiVpnService)
+                val binInfo = coreBridge.inspectBinaries()
+                VpnRuntimeBus.appendLog("Native binaries in nativeLibraryDir: ${binInfo.summary()}")
+
+                // 1. Generate Hysteria/ZIVPN client JSON & start libhysteria.so / libload.so
+                val launched = runCatching {
+                    coreBridge.startCoreAndLoader(node, settings, serviceScope)
+                }.onFailure { err ->
+                    VpnRuntimeBus.appendLog("Native launch error: ${err.message}")
+                }.getOrNull()
+                nativeProcesses = launched
+
+                val socks5Ready = if (launched?.coreProcess != null) {
+                    VpnRuntimeBus.appendLog("Waiting for local SOCKS5 proxy on ${HysteriaCoreBridge.LOCAL_SOCKS_ADDR}…")
+                    val ready = HysteriaCoreBridge.waitForLocalSocks5(timeoutMs = 3500L)
+                    if (ready) {
+                        VpnRuntimeBus.appendLog("Local SOCKS5 proxy listening on ${HysteriaCoreBridge.LOCAL_SOCKS_ADDR}")
+                    } else {
+                        VpnRuntimeBus.appendLog("SOCKS5 port ${HysteriaCoreBridge.LOCAL_SOCKS_PORT} did not respond in time; continuing with direct DNS fallback.")
+                    }
+                    ready
+                } else {
+                    false
+                }
+
+                // 2. Establish Android VpnService TUN interface (10.0.0.2/24, DNS 8.8.8.8 & 1.1.1.1)
                 val established = establishVpnInterface(node, settings)
                 if (established == null) {
                     VpnRuntimeBus.appendLog("Failed to establish Android VpnService TUN interface.")
+                    teardownActiveTunnel(keepState = true)
                     VpnRuntimeBus.updateState(
                         VpnConnectionState.ERROR,
                         "VPN permission denied or TUN interface unavailable."
@@ -201,31 +228,28 @@ class ZiVpnService : VpnService() {
                     acquireWakeLock()
                 }
 
-                val coreBridge = HysteriaCoreBridge(this@ZiVpnService)
-                runCatching {
-                    coreBridge.writeRuntimeConfig(node, settings)
-                }.onFailure { err ->
-                    VpnRuntimeBus.appendLog("Config write notice: ${err.message}")
-                }
-
-                val native = if (coreBridge.hasNativeCoreAvailable()) {
-                    runCatching {
-                        coreBridge.startNativePipeline(node, settings, established.fd)
-                    }.onFailure { err ->
-                        VpnRuntimeBus.appendLog("Native core fallback to Kotlin UDP relay: ${err.message}")
-                    }.getOrNull()
+                // 3. Optionally attach libtun2socks.so if bundled alongside libhysteria.so
+                val activeNative = if (launched != null && socks5Ready) {
+                    coreBridge.startTun2SocksIfAvailable(
+                        node = node,
+                        settings = settings,
+                        tunFd = established.fd,
+                        existing = launched,
+                        logScope = serviceScope
+                    )
                 } else {
-                    VpnRuntimeBus.appendLog("Native libuz/tun2socks not bundled; running Kotlin protected UDP TUN relay.")
-                    null
+                    launched
                 }
-                nativeProcesses = native
+                nativeProcesses = activeNative
 
-                val engineLabel = if (native != null) {
-                    "Hysteria/ZIVPN Core + tun2socks"
-                } else {
-                    "ZIVPN UDP TUN Engine"
+                val engineLabel = when {
+                    activeNative?.hasTun2Socks == true -> "libhysteria + tun2socks"
+                    activeNative?.coreProcess != null && socks5Ready -> "libhysteria • SOCKS5 :1080"
+                    activeNative?.coreProcess != null -> "libhysteria • Starting"
+                    else -> "Kotlin UDP Relay (add .so)"
                 }
 
+                // 4. Start TUN -> SOCKS5 (127.0.0.1:1080) forwarder & real-time TrafficStats loop
                 val engine = ZiVpnUdpTunnelEngine(
                     vpnService = this@ZiVpnService,
                     node = node,
@@ -233,12 +257,21 @@ class ZiVpnService : VpnService() {
                     tunInterface = established
                 )
                 tunnelEngine = engine
-                engine.start(serviceScope, engineLabel, native)
+                engine.start(
+                    scope = serviceScope,
+                    engineLabel = engineLabel,
+                    nativeProcesses = activeNative,
+                    socks5Ready = socks5Ready
+                )
 
                 registerNetworkWatcher(settings)
                 VpnRuntimeBus.updateState(VpnConnectionState.CONNECTED)
-                VpnRuntimeBus.appendLog("Tunnel active [$engineLabel] (${node.protocol.badge})")
-                val connectedLabel = if (node.isLocked) "Connected • Protected Official Server" else "Connected • ${node.host}:${node.port}"
+                VpnRuntimeBus.appendLog("Tunnel active [$engineLabel] (TUN 10.0.0.2/24, DNS 8.8.8.8/1.1.1.1)")
+                val connectedLabel = if (node.isLocked) {
+                    "Connected • $engineLabel"
+                } else {
+                    "Connected • ${node.host}:${node.port}"
+                }
                 updateNotification(node, connectedLabel)
             } catch (ce: CancellationException) {
                 throw ce
@@ -268,8 +301,15 @@ class ZiVpnService : VpnService() {
                 builder.addRoute("::", 0)
             }
 
-            runCatching { builder.addDnsServer(settings.dnsPrimary.ifBlank { "1.1.1.1" }) }
-            runCatching { builder.addDnsServer(settings.dnsSecondary.ifBlank { "8.8.8.8" }) }
+            val dnsList = linkedSetOf(
+                settings.dnsPrimary.ifBlank { "8.8.8.8" },
+                settings.dnsSecondary.ifBlank { "1.1.1.1" },
+                "8.8.8.8",
+                "1.1.1.1"
+            )
+            dnsList.take(2).forEach { dns ->
+                runCatching { builder.addDnsServer(dns) }
+            }
 
             when (settings.splitTunnelMode) {
                 SplitTunnelMode.BYPASS_SELECTED -> {
@@ -353,14 +393,16 @@ class ZiVpnService : VpnService() {
         unregisterNetworkWatcher()
         runCatching { tunnelEngine?.stop() }
         tunnelEngine = null
-        runCatching { nativeProcesses?.destroyAll() }
+        runCatching {
+            nativeProcesses?.destroyAll { msg -> VpnRuntimeBus.appendLog(msg) }
+        }
         nativeProcesses = null
         runCatching { tunInterface?.close() }
         tunInterface = null
         releaseWakeLock()
         if (!keepState) {
             VpnRuntimeBus.updateState(VpnConnectionState.DISCONNECTED)
-            VpnRuntimeBus.appendLog("Tunnel disconnected.")
+            VpnRuntimeBus.appendLog("Tunnel disconnected & native processes terminated.")
         }
     }
 

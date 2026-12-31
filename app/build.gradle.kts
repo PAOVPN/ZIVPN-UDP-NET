@@ -68,6 +68,31 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      // Ensure Android extracts .so executables (libhysteria.so, libload.so) into nativeLibraryDir
+      useLegacyPackaging = true
+    }
+  }
+  sourceSets {
+    getByName("main") {
+      jniLibs.srcDirs(
+        "src/main/jniLibs",
+        layout.buildDirectory.dir("generated/zivpnJniLibs").get().asFile
+      )
+    }
+  }
+}
+
+val syncRootNativeLibs by tasks.registering(Copy::class) {
+  from(layout.projectDirectory.dir("src/main")) {
+    include("libhysteria.so", "libload.so", "libtun2socks.so", "libuz.so", "libzivpn.so")
+  }
+  into(layout.buildDirectory.dir("generated/zivpnJniLibs/arm64-v8a"))
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+  dependsOn(syncRootNativeLibs)
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files

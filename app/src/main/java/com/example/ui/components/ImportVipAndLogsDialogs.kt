@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +55,7 @@ fun CheckUpdatesDialog(
 ) {
     val context = LocalContext.current
     val bridge = remember { HysteriaCoreBridge(context) }
-    val nativeReady = remember { bridge.hasNativeCoreAvailable() }
+    val binaryInfo = remember { bridge.inspectBinaries() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -87,7 +89,7 @@ fun CheckUpdatesDialog(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Native Binary Core: ${if (nativeReady) "libuz + libtun2socks detected" else "Kotlin UDP TUN Engine active"}",
+                            text = "Native Binary Core: ${if (binaryInfo.hasCore) binaryInfo.summary() else "Not bundled (Kotlin fallback)"}",
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 11.sp,
                             color = EmeraldTextSecondary
@@ -171,7 +173,14 @@ fun TunnelLogsDialog(
                         )
                     }
                 } else {
+                    val listState = rememberLazyListState()
+                    LaunchedEffect(logs.size) {
+                        if (logs.isNotEmpty()) {
+                            listState.animateScrollToItem(logs.lastIndex)
+                        }
+                    }
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -180,7 +189,10 @@ fun TunnelLogsDialog(
                                 text = line,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 11.sp,
-                                color = if (line.contains("error", ignoreCase = true)) {
+                                color = if (
+                                    line.contains("error", ignoreCase = true) ||
+                                    line.contains("failed", ignoreCase = true)
+                                ) {
                                     MaterialTheme.colorScheme.error
                                 } else {
                                     EmeraldMint
